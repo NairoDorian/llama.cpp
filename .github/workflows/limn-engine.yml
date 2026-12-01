@@ -1,0 +1,221 @@
+# The engine Limn downloads (https://github.com/NairoDorian/Limn_Image_to_SVG): this fork's
+# llama-server and llama-mtmd-cli with the Unlimited-SVG changes, built for every NVIDIA
+# generation each CUDA toolkit supports, plus macOS (Metal). Runs on a push to the `limn-engine`
+# branch and publishes one release, tagged limn-engine-<commit>, with llama.cpp's asset names
+# (llama-<tag>-bin-<os>-<backend>-<arch>.zip, cudart-llama-bin-win-cuda-<ver>-<arch>.zip) and a
+# .sha256 file beside each asset.
+#
+# CUDA 12.4 (Windows) and 12.8 (Linux) cover Maxwell to Ada (GTX 900 to RTX 40, including the
+# GTX 10 series that CUDA 13 dropped); CUDA 13.5 covers Turing to Blackwell (GTX 16, RTX 20 to 50).
+# Each build is self-contained: the backends are linked in (GGML_BACKEND_DL=OFF), as Limn runs them.
+
+name: Limn engine
+
+on:
+  push:
+    branches:
+      - limn-engine
+  workflow_dispatch:
+
+concurrency:
+  group: limn-engine-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows-cuda:
+    name: windows-cuda (${{ matrix.cuda }})
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # CTK >= 13.5 bundles CCCL >= 3.5; older toolkits need it pinned (as llama.cpp's release.yml)
+          - cuda: '12.4'
+            defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3'
+          - cuda: '13.5'
+            defines: ''
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Tag
+        id: tag
+        shell: bash
+        run: echo "name=limn-engine-$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Install CUDA toolkit
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: ${{ matrix.cuda }}
+          cuda_arch: x64
+
+      - name: Install Ninja
+        run: choco install ninja
+
+      - name: Build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF -DGGML_CUDA=ON ^
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF ${{ matrix.defines }}
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          cmake --build build -j %NINJA_JOBS% --target llama-server llama-mtmd-cli
+
+      - name: Smoke test
+        shell: cmd
+        run: |
+          set "PATH=%CUDA_PATH%\bin;%CUDA_PATH%\bin\x64;%PATH%"
+          build\bin\llama-server.exe --version
+
+      - name: Pack
+        run: |
+          Copy-Item LICENSE build\bin\
+          $name = "llama-${{ steps.tag.outputs.name }}-bin-win-cuda-${{ matrix.cuda }}-x64.zip"
+          7z a $name .\build\bin\*.exe .\build\bin\*.dll .\build\bin\LICENSE
+          $dst = '.\cudart\'
+          robocopy "${{ env.CUDA_PATH }}\bin" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          robocopy "${{ env.CUDA_PATH }}\lib" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          robocopy "${{ env.CUDA_PATH }}\bin\x64" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          7z a cudart-llama-bin-win-cuda-${{ matrix.cuda }}-x64.zip "$dst*"
+          exit 0
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-cuda-${{ matrix.cuda }}
+          path: |
+            llama-*-bin-win-cuda-*.zip
+            cudart-llama-bin-win-cuda-*.zip
+
+  ubuntu-cuda:
+    name: ubuntu-cuda (${{ matrix.label }})
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:${{ matrix.cuda }}-devel-ubuntu24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cuda: '12.8.2'
+            label: '12.8'
+            defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3'
+          - cuda: '13.5.0'
+            label: '13.5'
+            defines: ''
+    steps:
+      - name: Install git
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+
+      - uses: actions/checkout@v6
+
+      - name: Dependencies
+        run: apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev
+
+      - name: Tag
+        id: tag
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "name=limn-engine-$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF -DGGML_CUDA=ON -DGGML_CUDA_NCCL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF ${{ matrix.defines }}
+          cmake --build build -j $(nproc) --target llama-server llama-mtmd-cli
+
+      - name: Pack
+        shell: bash
+        run: |
+          tag="${{ steps.tag.outputs.name }}"
+          name="llama-$tag-bin-ubuntu-cuda-${{ matrix.label }}-x64"
+          mkdir -p "pkg/$name"
+          cp build/bin/llama-server build/bin/llama-mtmd-cli build/bin/*.so* LICENSE "pkg/$name/"
+          tar -czf "$name.tar.gz" -C pkg "$name"
+          major="${{ matrix.label }}"; major="${major%%.*}"
+          rt="cudart-llama-$tag-bin-ubuntu-cuda-${{ matrix.label }}-x64"
+          mkdir -p "pkg/$rt"
+          cp -L /usr/local/cuda/lib64/libcudart.so.$major /usr/local/cuda/lib64/libcublas.so.$major /usr/local/cuda/lib64/libcublasLt.so.$major "pkg/$rt/"
+          tar -czf "$rt.tar.gz" -C pkg "$rt"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ubuntu-cuda-${{ matrix.label }}
+          path: '*.tar.gz'
+
+  macos:
+    name: macos (arm64, Metal)
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Tag
+        id: tag
+        run: echo "name=limn-engine-$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='@loader_path' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build build -j $(sysctl -n hw.logicalcpu) --target llama-server llama-mtmd-cli
+          build/bin/llama-server --version
+
+      - name: Pack
+        run: |
+          name="llama-${{ steps.tag.outputs.name }}-bin-macos-arm64"
+          mkdir -p "pkg/$name"
+          cp build/bin/llama-server build/bin/llama-mtmd-cli build/bin/*.dylib LICENSE "pkg/$name/"
+          tar -czf "$name.tar.gz" -C pkg "$name"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64
+          path: '*.tar.gz'
+
+  publish:
+    needs: [windows-cuda, ubuntu-cuda, macos]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="limn-engine-$(git rev-parse --short=7 HEAD)"
+          cd dist
+          ls -la
+          for f in *.zip *.tar.gz; do sha256sum "$f" | cut -d' ' -f1 > "$f.sha256"; done
+          cat > notes.md <<EOF
+          llama.cpp with the Unlimited-SVG changes ([ggml-org/llama.cpp#33456](https://github.com/ggml-org/llama.cpp/pull/33456)), built at $(git rev-parse --short=7 HEAD) for [Limn](https://github.com/NairoDorian/Limn_Image_to_SVG), which downloads it.
+
+          | File | For |
+          |---|---|
+          | \`*-win-cuda-13.5-x64.zip\` | Windows, NVIDIA GTX 16 / RTX 20 to RTX 50 |
+          | \`*-win-cuda-12.4-x64.zip\` | Windows, NVIDIA GTX 900 / GTX 10 to RTX 40 |
+          | \`cudart-llama-bin-win-cuda-*.zip\` | NVIDIA's CUDA runtime for the matching Windows build |
+          | \`*-ubuntu-cuda-13.5-x64.tar.gz\`, \`*-ubuntu-cuda-12.8-x64.tar.gz\` | Linux x64, same split (runtime in \`cudart-llama-*\`) |
+          | \`*-macos-arm64.tar.gz\` | macOS on Apple Silicon (Metal) |
+
+          Each file has a \`.sha256\` beside it. Only \`llama-server\` and \`llama-mtmd-cli\` are built.
+          EOF
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" *.zip *.tar.gz *.sha256 --clobber
+          else
+            gh release create "$tag" *.zip *.tar.gz *.sha256 --target "$GITHUB_SHA" --title "Limn engine $tag" --notes-file notes.md --latest=false
+          fi
