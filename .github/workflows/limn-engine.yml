@@ -169,7 +169,8 @@ jobs:
           tag="${{ steps.tag.outputs.name }}"
           name="llama-$tag-bin-ubuntu-cuda-${{ matrix.cuda }}-${{ matrix.family }}-x64"
           mkdir -p "pkg/$name"
-          cp build/bin/llama-server build/bin/llama-mtmd-cli build/bin/*.so* LICENSE "pkg/$name/"
+          # -P: the .so and .so.N names stay symlinks (copied, each library was packed three times)
+          cp -P build/bin/llama-server build/bin/llama-mtmd-cli build/bin/*.so* LICENSE "pkg/$name/"
           tar -czf "$name.tar.gz" -C pkg "$name"
           if [ "${{ matrix.runtime }}" = true ]; then
             major="${{ matrix.cuda }}"; major="${major%%.*}"
