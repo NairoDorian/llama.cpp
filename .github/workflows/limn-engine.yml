@@ -8,6 +8,10 @@
 # CUDA 12.4 (Windows) and 12.8 (Linux) cover Maxwell to Ada (GTX 900 to RTX 40, including the
 # GTX 10 series that CUDA 13 dropped); CUDA 13.5 covers Turing to Blackwell (GTX 16, RTX 20 to 50).
 # Each build is self-contained: the backends are linked in (GGML_BACKEND_DL=OFF), as Limn runs them.
+# The CUDA builds link NVIDIA's driver library (nvcuda.dll, libcuda.so.1), which only the user's
+# driver provides: the runners have none, so the CUDA binaries are never run here (Limn runs
+# `llama-server --version` when it installs a build), and Linux links with --allow-shlib-undefined
+# as llama.cpp's own CUDA images do.
 
 name: Limn engine
 
@@ -64,14 +68,11 @@ jobs:
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
           cmake --build build -j %NINJA_JOBS% --target llama-server llama-mtmd-cli
 
-      - name: Smoke test
-        shell: cmd
-        run: |
-          set "PATH=%CUDA_PATH%\bin;%CUDA_PATH%\bin\x64;%PATH%"
-          build\bin\llama-server.exe --version
-
       - name: Pack
         run: |
+          foreach ($f in 'llama-server.exe', 'llama-mtmd-cli.exe', 'ggml-cuda.dll') {
+            if (-not (Test-Path "build\bin\$f")) { Write-Error "missing build\bin\$f"; exit 1 }
+          }
           Copy-Item LICENSE build\bin\
           $name = "llama-${{ steps.tag.outputs.name }}-bin-win-cuda-${{ matrix.cuda }}-x64.zip"
           7z a $name .\build\bin\*.exe .\build\bin\*.dll .\build\bin\LICENSE
@@ -125,6 +126,7 @@ jobs:
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
             -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF -DGGML_CUDA=ON -DGGML_CUDA_NCCL=OFF \
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF ${{ matrix.defines }}
           cmake --build build -j $(nproc) --target llama-server llama-mtmd-cli
@@ -150,7 +152,7 @@ jobs:
 
   macos:
     name: macos (arm64, Metal)
-    runs-on: macos-26
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
 
