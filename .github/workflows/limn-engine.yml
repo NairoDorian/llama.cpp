@@ -93,7 +93,7 @@ jobs:
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
-            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF -DGGML_CUDA=ON ^
+            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF -DGGML_CUDA=ON -DLLAMA_OPENSSL=OFF -DGGML_OPENMP=OFF ^
             "-DCMAKE_CUDA_ARCHITECTURES=${{ matrix.archs }}" ^
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF ${{ matrix.defines }}
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
@@ -104,6 +104,22 @@ jobs:
           foreach ($f in 'llama-server.exe', 'llama-mtmd-cli.exe', 'ggml-cuda.dll') {
             if (-not (Test-Path "build\bin\$f")) { Write-Error "missing build\bin\$f"; exit 1 }
           }
+          # the Visual C++ runtime, beside the files (Microsoft's app-local deployment): a fresh
+          # Windows does not have it
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
+          if (-not $crt) { Write-Error "no Visual C++ runtime under $vs\VC\Redist"; exit 1 }
+          Copy-Item "$($crt.FullName)\msvcp140*.dll", "$($crt.FullName)\vcruntime140*.dll" build\bin\
+          # every DLL the files import must be Windows', NVIDIA's (driver, CUDA runtime) or packed
+          # here: the runners have more installed than users (OpenSSL was linked once, unshipped)
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $packed = (Get-ChildItem build\bin -Filter *.dll).Name
+          $system = '^(kernel32|user32|advapi32|shell32|ole32|oleaut32|ws2_32|bcrypt|crypt32|shlwapi|gdi32|version|dbghelp|psapi|iphlpapi|secur32|ntdll|winmm|ucrtbase|api-ms-win-.+|nvcuda|cudart64_\d+|cublas64_\d+|cublasLt64_\d+)\.dll$'
+          $imports = Get-ChildItem build\bin\*.exe, build\bin\*.dll | ForEach-Object { & $dumpbin.FullName /nologo /dependents $_.FullName } |
+            ForEach-Object { if ($_ -match '^\s+(\S+\.dll)\s*$') { $Matches[1] } } | Sort-Object -Unique
+          $missing = $imports | Where-Object { $packed -notcontains $_ -and $_ -notmatch $system }
+          "imports: $($imports -join ', ')"
+          if ($missing) { Write-Error "the package would need DLLs it does not hold: $($missing -join ', ')"; exit 1 }
           Copy-Item LICENSE build\bin\
           $name = "llama-${{ steps.tag.outputs.name }}-bin-win-cuda-${{ matrix.cuda }}-${{ matrix.family }}-x64.zip"
           7z a $name .\build\bin\*.exe .\build\bin\*.dll .\build\bin\LICENSE
@@ -155,7 +171,7 @@ jobs:
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
-            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF -DGGML_CUDA=ON -DGGML_CUDA_NCCL=OFF \
+            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF -DGGML_CUDA=ON -DGGML_CUDA_NCCL=OFF -DLLAMA_OPENSSL=OFF -DGGML_OPENMP=OFF \
             '-DCMAKE_CUDA_ARCHITECTURES=${{ matrix.archs }}' \
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF ${{ matrix.defines }}
           cmake --build build -j $(nproc) --target llama-server llama-mtmd-cli
@@ -166,6 +182,13 @@ jobs:
           for f in llama-server llama-mtmd-cli libggml-cuda.so; do
             [ -e "build/bin/$f" ] || { echo "missing build/bin/$f"; exit 1; }
           done
+          # every library the files need must be the base system's, NVIDIA's (driver, CUDA runtime)
+          # or packed here: the build image has more installed than users (OpenSSL, OpenMP)
+          needed=$(for f in build/bin/llama-server build/bin/llama-mtmd-cli build/bin/*.so; do
+            objdump -p "$f" | awk '/NEEDED/ {print $2}'; done | sort -u)
+          echo "needs: $(echo $needed)"
+          extra=$(echo "$needed" | grep -v -E '^(libc|libm|libdl|libpthread|librt|libstdc\+\+|libgcc_s|ld-linux-x86-64|libcuda|libcudart|libcublas|libcublasLt|libggml[a-z-]*|libllama[a-z-]*|libmtmd)\.so(\.[0-9]+)*$' || true)
+          [ -z "$extra" ] || { echo "the package would need libraries users may not have: $extra"; exit 1; }
           tag="${{ steps.tag.outputs.name }}"
           name="llama-$tag-bin-ubuntu-cuda-${{ matrix.cuda }}-${{ matrix.family }}-x64"
           mkdir -p "pkg/$name"
@@ -200,10 +223,14 @@ jobs:
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_RPATH='@loader_path' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-            -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+            -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 -DLLAMA_OPENSSL=OFF \
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
           cmake --build build -j $(sysctl -n hw.logicalcpu) --target llama-server llama-mtmd-cli
           build/bin/llama-server --version
+          # only the system's libraries and the packed ones (@rpath, @loader_path): never the
+          # runner's Homebrew
+          extra=$(otool -L build/bin/llama-server build/bin/llama-mtmd-cli build/bin/*.dylib | awk 'NF > 1 {print $1}' | grep -v -E '^(/usr/lib/|/System/Library/|@rpath/|@loader_path/)' || true)
+          [ -z "$extra" ] || { echo "the package would need libraries users may not have: $extra"; exit 1; }
 
       - name: Pack
         run: |
