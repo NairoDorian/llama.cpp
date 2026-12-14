@@ -1,0 +1,72 @@
+name: Build Unlimited-SVG Windows Vulkan
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-win-vulkan-x64:
+    runs-on: windows-2025
+    env:
+      VULKAN_VERSION: 1.4.357.0
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Ninja & LLVM
+        run: |
+          choco install ninja -y
+          choco install llvm --version=22.1.8 -y
+          Add-Content $env:GITHUB_PATH "C:\Program Files\LLVM\bin"
+
+      - name: Install Vulkan SDK
+        run: |
+          curl.exe -L -o "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\${env:VULKAN_VERSION}\bin"
+
+      - name: Build llama-server + mtmd + CPU variants (LLVM + Ninja)
+        run: |
+          cmake -S . -B build-cpu -G "Ninja Multi-Config" `
+            -DCMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake `
+            -DLLAMA_OPENSSL=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_TOOLS=ON `
+            -DLLAMA_BUILD_SERVER=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_CPU_ALL_VARIANTS=ON `
+            -DGGML_OPENMP=ON `
+            -DGGML_OPENMP_FETCH=ON
+          cmake --build build-cpu --config Release --parallel
+
+      - name: Build ggml-vulkan.dll (MSVC)
+        run: |
+          cmake -S . -B build-vk `
+            -DLLAMA_OPENSSL=OFF `
+            -DGGML_VULKAN=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_CPU=OFF `
+            -DGGML_BACKEND_DL=ON
+          cmake --build build-vk --config Release --parallel --target ggml-vulkan
+
+      - name: Collect minimal runtime for Unlimited-SVG
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item build-cpu\bin\Release\llama-server.exe dist\
+          Copy-Item build-cpu\bin\Release\*.dll dist\
+          Copy-Item build-vk\bin\Release\ggml-vulkan.dll dist\
+          Get-ChildItem dist | Format-Table Name, Length -AutoSize
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-unlimited-svg-win-vulkan-x64
+          path: dist/
